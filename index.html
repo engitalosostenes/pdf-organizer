@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2563eb">
+  <title>PDF Organizer</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <h1>PDF Organizer</h1>
+      <nav id="folders"></nav>
+      <button id="newFolderBtn" class="ghost">+ Nova pasta</button>
+    </aside>
+
+    <main>
+      <header class="toolbar">
+        <button id="importBtn" class="primary">Importar PDFs</button>
+        <input type="file" id="fileInput" accept="application/pdf" multiple hidden>
+
+        <input type="search" id="searchInput" placeholder="Filtrar por título, autor ou tag">
+        <button id="fullTextBtn" class="ghost">Buscar no texto</button>
+
+        <button id="exportBtn" class="ghost">Exportar backup</button>
+        <button id="importBackupBtn" class="ghost">Restaurar backup</button>
+        <input type="file" id="backupInput" accept=".zip,application/zip" hidden>
+      </header>
+
+      <div id="progress" hidden></div>
+      <section id="grid" class="grid"></section>
+      <p id="empty" class="empty" hidden>Nenhum PDF aqui. Toque em "Importar PDFs".</p>
+    </main>
+  </div>
+
+  <!-- Leitor -->
+  <section id="reader" class="reader" hidden>
+    <div class="reader-bar">
+      <button id="closeReader" class="ghost">← Biblioteca</button>
+      <span id="readerTitle"></span>
+      <span class="spacer"></span>
+      <button id="prevPage" class="ghost">‹</button>
+      <span id="pageInfo"></span>
+      <button id="nextPage" class="ghost">›</button>
+    </div>
+    <div id="canvasWrap" class="canvas-wrap">
+      <canvas id="pdfCanvas"></canvas>
+    </div>
+  </section>
+
+  <!-- Editar metadados -->
+  <dialog id="editDialog">
+    <form id="editForm">
+      <h2>Editar PDF</h2>
+      <label>Título <input name="title" required></label>
+      <label>Autor <input name="author"></label>
+      <label>Pasta <select name="folderId" id="folderSelect"></select></label>
+      <label>Tags (separadas por vírgula) <input name="tags" placeholder="ex.: engenharia, orçamento"></label>
+      <div class="dialog-actions">
+        <button type="button" id="deleteBookBtn" class="danger">Excluir</button>
+        <span class="spacer"></span>
+        <button type="submit" value="cancel" formnovalidate class="ghost">Cancelar</button>
+        <button type="submit" value="ok" class="primary">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Busca no texto -->
+  <dialog id="searchDialog">
+    <form method="dialog">
+      <h2>Buscar no texto</h2>
+      <input id="fullTextInput" placeholder="Digite pelo menos 3 letras" autocomplete="off">
+      <div id="fullTextResults" class="results"></div>
+      <div class="dialog-actions">
+        <span class="spacer"></span>
+        <button value="close" class="ghost">Fechar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
