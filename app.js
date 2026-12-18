@@ -516,10 +516,15 @@ async function addBookFromBytes(
 
 $('#importBtn').onclick = () => $('#fileInput').click();
 
-$('#fileInput').onchange = (e) => {
-  const files = [...e.target.files];
-  e.target.value = '';
-  importFiles(files);
+// Só limpamos o seletor depois de ler os arquivos. No Android, limpar antes
+// invalida os arquivos escolhidos e a leitura falha com "file not found".
+$('#fileInput').onchange = async (e) => {
+  const input = e.target;
+  try {
+    await importFiles([...input.files]);
+  } finally {
+    input.value = '';
+  }
 };
 
 async function importFiles(fileList) {
@@ -807,10 +812,13 @@ $('#exportBtn').onclick = async () => {
 $('#importBackupBtn').onclick = () => $('#backupInput').click();
 
 $('#backupInput').onchange = async (e) => {
-  const file = e.target.files[0];
-  e.target.value = '';
+  const input = e.target;
+  const file = input.files[0];
   if (!file) return;
-  if (!confirm('Restaurar o backup adiciona os PDFs do arquivo à biblioteca atual. Continuar?')) return;
+  if (!confirm('Restaurar o backup adiciona os PDFs do arquivo à biblioteca atual. Continuar?')) {
+    input.value = '';
+    return;
+  }
 
   setProgress('Restaurando backup…');
   try {
@@ -838,6 +846,7 @@ $('#backupInput').onchange = async (e) => {
     alert('Não foi possível restaurar o backup: ' + err.message);
   } finally {
     setProgress('');
+    input.value = '';
   }
 };
 

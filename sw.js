@@ -1,6 +1,6 @@
 // Service worker: funcionamento offline e recebimento de PDFs compartilhados.
 // Ao mudar algum arquivo do app, aumente a versão do CACHE para forçar a atualização.
-const CACHE = 'pdf-organizer-v3';
+const CACHE = 'pdf-organizer-v4';
 const SHARE_INBOX = 'share-inbox';
 
 // Arquivos do app que são guardados logo na instalação.
