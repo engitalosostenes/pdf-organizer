@@ -1,11 +1,13 @@
 // Camada de armazenamento local (IndexedDB). Tudo fica no próprio tablet.
+// books:    metadados + capa
+// files:    referência ao PDF (OPFS) ou o próprio Blob (fallback)
+// texts:    texto de cada página, para busca, leitura em voz alta e OCR
+// folders:  pastas
+// notes:    marcadores, destaques e desenhos (uma entrada por livro)
+// sessions: registro de sessões de leitura (para as estatísticas)
 const NAME = 'pdf-organizer';
-const VERSION = 1;
-const STORES = ['books', 'files', 'texts', 'folders'];
-// books:   metadados + capa (sem o arquivo)
-// files:   Blob do PDF
-// texts:   texto de cada página, para busca
-// folders: pastas
+const VERSION = 2;
+const STORES = ['books', 'files', 'texts', 'folders', 'notes', 'sessions'];
 
 let dbp;
 

@@ -1,14 +1,25 @@
-import * as pdfjsLib from './vendor/pdf.min.mjs';
-import * as fflate from './vendor/fflate.mjs';
+// Tela principal: biblioteca, pastas, arrastar, seleção múltipla, ferramentas
+// de PDF, estatísticas, aparência, backup e recebimento de arquivos compartilhados.
 import { db } from './db.js';
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
+import { savePdf, loadPdf, deletePdf } from './storage.js';
+import {
+  openDocument,
+  extractTexts,
+  renderCover,
+  splitPdf,
+  mergePdfs,
+  rotatePdf,
+} from './pdfutil.js';
+import { recognizePages } from './ocr.js';
+import { initReader, openBook } from './reader.js';
+import * as fflate from './vendor/fflate.mjs';
 
 // ---------- Utilitários ----------
 const $ = (sel) => document.querySelector(sel);
 const field = (name) => $('#editForm').querySelector(`[name="${name}"]`);
 const enc = (s) => new TextEncoder().encode(s);
 const dec = (u) => new TextDecoder().decode(u);
+const uid = () => crypto.randomUUID();
 
 function el(tag, props = {}, text) {
   const node = document.createElement(tag);
@@ -36,21 +47,35 @@ function dateStamp() {
   return new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-');
 }
 
+const progressOf = (b) => (b.pages ? (b.lastPage || 1) / b.pages : 0);
+const statusOf = (b) => {
+  if (!b.lastOpened) return 'unread';
+  return b.pages && b.lastPage >= b.pages ? 'done' : 'reading';
+};
+
 // ---------- Estado ----------
 const state = {
   books: [],
   folders: [],
   folder: 'all', // 'all' | 'none' | id de pasta
   query: '',
+  sort: 'recent',
+  status: 'all',
+  selectMode: false,
+  selected: new Set(), // ids, na ordem em que foram selecionados
 };
+
+let lastDragEnd = 0;
 
 async function load() {
   state.books = await db.getAll('books');
   state.folders = (await db.getAll('folders')).sort((a, b) =>
     a.name.localeCompare(b.name, 'pt-BR')
   );
+  state.selected = new Set([...state.selected].filter((id) => state.books.some((b) => b.id === id)));
   renderFolders();
   renderGrid();
+  renderBulk();
 }
 
 // ---------- Pastas ----------
@@ -73,11 +98,13 @@ function renderFolders() {
           : state.books.filter((b) => b.folderId === f.id).length;
 
     const row = el('div', { className: 'folder-row' });
-    if (f.id !== 'all') row.dataset.dropFolder = f.id; // alvo para arrastar cards
-    const btn = el('button', {
-      className: 'folder' + (state.folder === f.id ? ' active' : ''),
-      title: f.name,
-    }, `${f.name} (${count})`);
+    if (f.id !== 'all') row.dataset.dropFolder = f.id; // alvo para arrastar
+
+    const btn = el(
+      'button',
+      { className: 'folder' + (state.folder === f.id ? ' active' : ''), title: f.name },
+      `${f.name} (${count})`
+    );
     btn.onclick = () => {
       state.folder = f.id;
       renderFolders();
@@ -117,22 +144,31 @@ function renderFolders() {
 $('#newFolderBtn').onclick = async () => {
   const name = prompt('Nome da nova pasta:');
   if (!name || !name.trim()) return;
-  const folder = { id: crypto.randomUUID(), name: name.trim() };
-  await db.put('folders', folder);
+  await db.put('folders', { id: uid(), name: name.trim() });
   await load();
 };
 
 // ---------- Biblioteca ----------
 function visibleBooks() {
   const q = state.query.trim().toLowerCase();
+  const sorters = {
+    recent: (a, b) => (b.lastOpened || 0) - (a.lastOpened || 0),
+    title: (a, b) => a.title.localeCompare(b.title, 'pt-BR'),
+    author: (a, b) =>
+      (a.author || '').localeCompare(b.author || '', 'pt-BR') || a.title.localeCompare(b.title, 'pt-BR'),
+    progress: (a, b) => progressOf(b) - progressOf(a),
+    added: (a, b) => (b.addedAt || 0) - (a.addedAt || 0),
+  };
+
   return state.books
     .filter((b) => {
       if (state.folder === 'none' && b.folderId) return false;
       if (state.folder !== 'all' && state.folder !== 'none' && b.folderId !== state.folder) return false;
+      if (state.status !== 'all' && statusOf(b) !== state.status) return false;
       if (!q) return true;
       return [b.title, b.author, ...(b.tags || [])].join(' ').toLowerCase().includes(q);
     })
-    .sort((a, b) => (b.lastOpened || 0) - (a.lastOpened || 0) || a.title.localeCompare(b.title, 'pt-BR'));
+    .sort(sorters[state.sort]);
 }
 
 function renderGrid() {
@@ -142,15 +178,15 @@ function renderGrid() {
   $('#empty').hidden = list.length > 0;
 
   for (const b of list) {
-    const card = el('article', { className: 'card' });
+    const selected = state.selected.has(b.id);
+    const card = el('article', { className: 'card' + (selected ? ' selected' : '') });
 
     const cover = el('img', { className: 'cover', alt: '', draggable: false });
     if (b.cover) cover.src = b.cover;
 
     const info = el('div', { className: 'info' });
-    const pct = b.pages ? Math.round(((b.lastPage || 1) / b.pages) * 100) : 0;
     const fill = el('span');
-    fill.style.width = pct + '%';
+    fill.style.width = Math.round(progressOf(b) * 100) + '%';
     const bar = el('div', { className: 'bar' });
     bar.append(fill);
 
@@ -158,7 +194,7 @@ function renderGrid() {
       el('strong', {}, b.title),
       el('small', {}, `${b.author || 'Autor desconhecido'} · ${b.pages} p.`),
       el('small', { className: 'tags' }, (b.tags || []).map((t) => '#' + t).join(' ')),
-      bar,
+      bar
     );
 
     const editBtn = el('button', { className: 'edit', title: 'Editar' }, '✎');
@@ -167,10 +203,17 @@ function renderGrid() {
       openEdit(b);
     };
 
-    card.append(cover, info, editBtn);
+    const check = el('span', { className: 'check' }, selected ? '✓' : '');
+    check.hidden = !state.selectMode;
+
+    card.append(cover, info, editBtn, check);
     card.onclick = () => {
       if (Date.now() - lastDragEnd < 400) return; // não abre o PDF logo após arrastar
-      openBook(b.id);
+      if (state.selectMode) {
+        toggleSelect(b.id);
+        return;
+      }
+      openBook(b.id).catch((err) => alert('Não foi possível abrir: ' + err.message));
     };
     attachDrag(card, b);
     grid.append(card);
@@ -182,14 +225,121 @@ $('#searchInput').addEventListener('input', (e) => {
   renderGrid();
 });
 
+$('#sortSelect').onchange = (e) => {
+  state.sort = e.target.value;
+  renderGrid();
+};
+
+$('#statusSelect').onchange = (e) => {
+  state.status = e.target.value;
+  renderGrid();
+};
+
+// ---------- Seleção múltipla ----------
+function toggleSelect(id) {
+  if (state.selected.has(id)) state.selected.delete(id);
+  else state.selected.add(id);
+  renderGrid();
+  renderBulk();
+}
+
+$('#selectBtn').onclick = () => {
+  state.selectMode = !state.selectMode;
+  if (!state.selectMode) state.selected.clear();
+  $('#selectBtn').classList.toggle('on', state.selectMode);
+  $('#selectBtn').textContent = state.selectMode ? 'Concluir seleção' : 'Selecionar';
+  renderGrid();
+  renderBulk();
+};
+
+function renderBulk() {
+  const bar = $('#bulkBar');
+  bar.hidden = !state.selectMode;
+  const n = state.selected.size;
+  $('#bulkCount').textContent = `${n} selecionado(s)`;
+  $('#mergeBtn').disabled = n < 2;
+  $('#bulkTag').disabled = n === 0;
+  $('#bulkMove').disabled = n === 0;
+  $('#bulkDelete').disabled = n === 0;
+
+  const sel = $('#bulkFolder');
+  const current = sel.value;
+  sel.innerHTML = '';
+  sel.append(el('option', { value: '' }, 'Sem pasta'));
+  for (const f of state.folders) sel.append(el('option', { value: f.id }, f.name));
+  if ([...sel.options].some((o) => o.value === current)) sel.value = current;
+}
+
+$('#bulkMove').onclick = async () => {
+  const folderId = $('#bulkFolder').value || null;
+  for (const id of state.selected) {
+    const b = state.books.find((x) => x.id === id);
+    if (b) {
+      b.folderId = folderId;
+      await db.put('books', b);
+    }
+  }
+  await load();
+};
+
+$('#bulkTag').onclick = async () => {
+  const input = prompt('Tags para adicionar (separadas por vírgula):');
+  if (!input) return;
+  const tags = input.split(',').map((t) => t.trim()).filter(Boolean);
+  for (const id of state.selected) {
+    const b = state.books.find((x) => x.id === id);
+    if (!b) continue;
+    b.tags = [...new Set([...(b.tags || []), ...tags])];
+    await db.put('books', b);
+  }
+  await load();
+};
+
+$('#bulkDelete').onclick = async () => {
+  if (!confirm(`Excluir ${state.selected.size} PDF(s)? Isso não pode ser desfeito.`)) return;
+  for (const id of state.selected) await removeBook(id);
+  state.selected.clear();
+  await load();
+};
+
+$('#mergeBtn').onclick = async () => {
+  const ids = [...state.selected];
+  if (ids.length < 2) return;
+  setProgress('Juntando PDFs…');
+  try {
+    const parts = [];
+    let texts = [];
+    for (const id of ids) {
+      const blob = await loadPdf(id);
+      parts.push(new Uint8Array(await blob.arrayBuffer()));
+      texts = texts.concat((await db.get('texts', id))?.pages || []);
+    }
+    const title = prompt('Título do PDF unido:', 'Documento unido');
+    if (!title) return;
+    const merged = await mergePdfs(parts);
+    await addBookFromBytes(merged, {
+      title: title.trim(),
+      folderId: state.folder !== 'all' && state.folder !== 'none' ? state.folder : null,
+      texts,
+    });
+    state.selectMode = false;
+    state.selected.clear();
+    $('#selectBtn').classList.remove('on');
+    $('#selectBtn').textContent = 'Selecionar';
+    await load();
+  } catch (err) {
+    alert('Não foi possível juntar: ' + err.message);
+  } finally {
+    setProgress('');
+  }
+};
+
 // ---------- Arrastar entre pastas ----------
-// Usa eventos de ponteiro, então funciona com mouse e com toque no tablet.
+// Usa eventos de ponteiro: funciona com mouse e com toque.
 // No toque, segure o card por cerca de meio segundo antes de arrastar,
 // para não atrapalhar a rolagem da grade.
-const drag = { active: false, book: null, ghost: null, card: null };
-let lastDragEnd = 0;
+const drag = { active: false, books: [], ghost: null, card: null };
 
-// Impede a rolagem da tela enquanto um card está sendo arrastado
 window.addEventListener(
   'touchmove',
   (e) => {
@@ -200,7 +350,7 @@ window.addEventListener(
 
 function attachDrag(card, book) {
   card.addEventListener('contextmenu', (e) => e.preventDefault());
-  // Impede o arrasto nativo do navegador (da capa, por exemplo), que cancelaria nosso arrasto
+  // Impede o arrasto nativo do navegador, que cancelaria o nosso
   card.addEventListener('dragstart', (e) => e.preventDefault());
 
   card.addEventListener('pointerdown', (e) => {
@@ -216,7 +366,12 @@ function attachDrag(card, book) {
 
     const begin = (x, y) => {
       started = true;
-      startDrag(book, card, x, y);
+      // Se o card faz parte da seleção, arrasta todos os selecionados
+      const books =
+        state.selectMode && state.selected.has(book.id)
+          ? [...state.selected].map((id) => state.books.find((b) => b.id === id)).filter(Boolean)
+          : [book];
+      startDrag(books, card, x, y);
     };
 
     if (touch) timer = setTimeout(() => begin(x0, y0), 500);
@@ -234,7 +389,7 @@ function attachDrag(card, book) {
         const dist = Math.hypot(ev.clientX - x0, ev.clientY - y0);
         if (dist < (touch ? 12 : 6)) return;
         if (touch) {
-          cleanup(); // no toque, movimento antes do toque longo é rolagem
+          cleanup(); // movimento antes do toque longo é rolagem
           return;
         }
         begin(ev.clientX, ev.clientY);
@@ -260,11 +415,12 @@ function attachDrag(card, book) {
   });
 }
 
-function startDrag(book, card, x, y) {
+function startDrag(books, card, x, y) {
   drag.active = true;
-  drag.book = book;
+  drag.books = books;
   drag.card = card;
-  drag.ghost = el('div', { className: 'drag-ghost' }, book.title);
+  const label = books.length > 1 ? `${books.length} PDFs` : books[0].title;
+  drag.ghost = el('div', { className: 'drag-ghost' }, label);
   document.body.append(drag.ghost);
   card.classList.add('dragging');
   if (navigator.vibrate) navigator.vibrate(15);
@@ -275,7 +431,6 @@ function moveDrag(x, y) {
   if (!drag.ghost) return;
   drag.ghost.style.left = x + 'px';
   drag.ghost.style.top = y + 'px';
-
   const target = dropTargetAt(x, y);
   document.querySelectorAll('.drop-target').forEach((n) => {
     if (n !== target) n.classList.remove('drop-target');
@@ -292,7 +447,7 @@ function clearDrag() {
   drag.active = false;
   drag.card?.classList.remove('dragging');
   drag.ghost?.remove();
-  drag.book = null;
+  drag.books = [];
   drag.card = null;
   drag.ghost = null;
   document.querySelectorAll('.drop-target').forEach((n) => n.classList.remove('drop-target'));
@@ -300,26 +455,65 @@ function clearDrag() {
 }
 
 async function endDrag(x, y) {
-  const book = drag.book;
+  const books = drag.books;
   const target = dropTargetAt(x, y);
   clearDrag();
-  if (!book || !target) return;
+  if (!books.length || !target) return;
 
   const folderId = target.dataset.dropFolder === 'none' ? null : target.dataset.dropFolder;
-  if ((book.folderId || null) === folderId) return;
+  const toMove = books.filter((b) => (b.folderId || null) !== folderId);
+  if (!toMove.length) return;
 
-  book.folderId = folderId;
-  await db.put('books', book);
+  for (const b of toMove) {
+    b.folderId = folderId;
+    await db.put('books', b);
+  }
 
   const folderName = folderId
     ? state.folders.find((f) => f.id === folderId)?.name ?? 'pasta'
     : 'Sem pasta';
-  setProgress(`"${book.title}" movido para ${folderName}.`);
+  const what = toMove.length > 1 ? `${toMove.length} PDFs` : `"${toMove[0].title}"`;
+  setProgress(`${what} movido para ${folderName}.`);
   setTimeout(() => setProgress(''), 2500);
+  state.selected.clear();
   await load();
 }
 
 // ---------- Importação ----------
+async function addBookFromBytes(
+  bytes,
+  { title, author = '', folderId = null, texts = null, fileName = 'documento.pdf', onProgress = null }
+) {
+  const blob = new Blob([bytes], { type: 'application/pdf' });
+  const pdf = await openDocument(blob);
+  try {
+    const meta = await pdf.getMetadata().catch(() => ({ info: {} }));
+    const info = meta.info || {};
+    const id = uid();
+    const cover = await renderCover(pdf);
+    const pageTexts = texts ?? (await extractTexts(pdf, onProgress));
+
+    await savePdf(id, blob);
+    await db.put('texts', { id, pages: pageTexts });
+    await db.put('books', {
+      id,
+      title: (title || (info.Title || '').trim() || fileName.replace(/\.pdf$/i, '')).trim(),
+      author: (author || info.Author || '').trim(),
+      folderId,
+      tags: [],
+      fileName,
+      pages: pdf.numPages,
+      cover,
+      lastPage: 1,
+      lastOpened: 0,
+      addedAt: Date.now(),
+    });
+    return id;
+  } finally {
+    pdf.destroy();
+  }
+}
+
 $('#importBtn').onclick = () => $('#fileInput').click();
 
 $('#fileInput').onchange = (e) => {
@@ -329,7 +523,7 @@ $('#fileInput').onchange = (e) => {
 };
 
 async function importFiles(fileList) {
-  const files = fileList.filter(
+  const files = [...fileList].filter(
     (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
   );
   if (!files.length) {
@@ -343,7 +537,11 @@ async function importFiles(fileList) {
     const file = files[i];
     setProgress(`Importando ${i + 1}/${files.length}: ${file.name}`);
     try {
-      await importOne(file, folderId);
+      await addBookFromBytes(new Uint8Array(await file.arrayBuffer()), {
+        fileName: file.name,
+        folderId,
+        onProgress: (n, total) => setProgress(`Indexando texto… ${n}/${total}`),
+      });
     } catch (err) {
       console.error(err);
       alert(`Falha ao importar ${file.name}: ${err.message}`);
@@ -354,163 +552,22 @@ async function importFiles(fileList) {
   await load();
 }
 
-async function importOne(file, folderId) {
-  const buf = await file.arrayBuffer();
-  // PDF.js pode transferir o buffer, então passamos uma cópia.
-  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
+// Recebe PDFs enviados pelo menu "Compartilhar" do Android (ver sw.js)
+async function importShared() {
+  if (!('caches' in window)) return;
+  const cache = await caches.open('share-inbox');
+  const keys = await cache.keys();
+  if (!keys.length) return;
 
-  try {
-    const meta = await pdf.getMetadata().catch(() => ({ info: {} }));
-    const info = meta.info || {};
-    const id = crypto.randomUUID();
-
-    const coverCanvas = await renderPageToCanvas(pdf, 1, 320);
-    const cover = coverCanvas.toDataURL('image/jpeg', 0.8);
-
-    const pages = [];
-    for (let n = 1; n <= pdf.numPages; n++) {
-      const page = await pdf.getPage(n);
-      const content = await page.getTextContent();
-      pages.push(content.items.map((it) => it.str ?? '').join(' '));
-      page.cleanup();
-      if (n % 10 === 0) setProgress(`Indexando texto… ${n}/${pdf.numPages}`);
-    }
-
-    const title = ((info.Title || '').trim()) || file.name.replace(/\.pdf$/i, '');
-
-    await db.put('files', { id, blob: new Blob([buf], { type: 'application/pdf' }) });
-    await db.put('texts', { id, pages });
-    await db.put('books', {
-      id,
-      title,
-      author: (info.Author || '').trim(),
-      folderId,
-      tags: [],
-      fileName: file.name,
-      pages: pdf.numPages,
-      cover,
-      lastPage: 1,
-      lastOpened: 0,
-      addedAt: Date.now(),
-    });
-  } finally {
-    pdf.destroy();
+  const files = [];
+  for (const key of keys) {
+    const res = await cache.match(key);
+    const name = decodeURIComponent(res.headers.get('X-Name') || 'documento.pdf');
+    files.push(new File([await res.blob()], name, { type: 'application/pdf' }));
+    await cache.delete(key);
   }
+  await importFiles(files);
 }
-
-async function renderPageToCanvas(pdf, num, cssWidth) {
-  const page = await pdf.getPage(num);
-  const base = page.getViewport({ scale: 1 });
-  const vp = page.getViewport({ scale: cssWidth / base.width });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.floor(vp.width);
-  canvas.height = Math.floor(vp.height);
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-  page.cleanup();
-  return canvas;
-}
-
-// ---------- Leitor ----------
-const reader = { id: null, doc: null, page: 1, task: null, token: 0 };
-
-async function openBook(id, pageOverride) {
-  const book = state.books.find((b) => b.id === id);
-  const rec = await db.get('files', id);
-  if (!book || !rec) {
-    alert('Arquivo não encontrado.');
-    return;
-  }
-
-  releaseReader();
-  reader.id = id;
-  reader.doc = await pdfjsLib.getDocument({
-    data: new Uint8Array(await rec.blob.arrayBuffer()),
-  }).promise;
-
-  $('#readerTitle').textContent = book.title;
-  $('#reader').hidden = false;
-
-  const start = pageOverride ?? book.lastPage ?? 1;
-  book.lastOpened = Date.now();
-  await db.put('books', book);
-  await goToPage(Math.min(start, reader.doc.numPages));
-}
-
-async function goToPage(n) {
-  if (!reader.doc) return;
-  n = Math.max(1, Math.min(n, reader.doc.numPages));
-  reader.page = n;
-
-  const token = ++reader.token;
-  if (reader.task) reader.task.cancel();
-
-  const canvas = $('#pdfCanvas');
-  const wrap = $('#canvasWrap');
-  const page = await reader.doc.getPage(n);
-  if (token !== reader.token) return;
-
-  const base = page.getViewport({ scale: 1 });
-  const cssWidth = wrap.clientWidth - 24;
-  const dpr = window.devicePixelRatio || 1;
-  const vp = page.getViewport({ scale: (cssWidth / base.width) * dpr });
-
-  canvas.width = Math.floor(vp.width);
-  canvas.height = Math.floor(vp.height);
-  canvas.style.width = cssWidth + 'px';
-  canvas.style.height = (cssWidth * base.height) / base.width + 'px';
-
-  reader.task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
-  try {
-    await reader.task.promise;
-  } catch (err) {
-    if (err?.name !== 'RenderingCancelledException') console.error(err);
-    return;
-  }
-  if (token !== reader.token) return;
-
-  $('#pageInfo').textContent = `${n} / ${reader.doc.numPages}`;
-
-  // Guarda a última página lida
-  const book = state.books.find((b) => b.id === reader.id);
-  if (book && book.lastPage !== n) {
-    book.lastPage = n;
-    await db.put('books', book);
-  }
-}
-
-function releaseReader() {
-  reader.token++;
-  if (reader.task) reader.task.cancel();
-  if (reader.doc) reader.doc.destroy();
-  reader.doc = null;
-  reader.id = null;
-}
-
-function closeReader() {
-  releaseReader();
-  $('#reader').hidden = true;
-  renderFolders();
-  renderGrid();
-}
-
-$('#closeReader').onclick = closeReader;
-$('#prevPage').onclick = () => goToPage(reader.page - 1);
-$('#nextPage').onclick = () => goToPage(reader.page + 1);
-
-document.addEventListener('keydown', (e) => {
-  if ($('#reader').hidden) return;
-  if (e.key === 'ArrowRight' || e.key === 'PageDown') goToPage(reader.page + 1);
-  if (e.key === 'ArrowLeft' || e.key === 'PageUp') goToPage(reader.page - 1);
-  if (e.key === 'Escape') closeReader();
-});
-
-let resizeTimer;
-window.addEventListener('resize', () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => {
-    if (reader.doc && !$('#reader').hidden) goToPage(reader.page);
-  }, 200);
-});
 
 // ---------- Editar ----------
 let editingId = null;
@@ -549,79 +606,171 @@ $('#editForm').addEventListener('submit', async (e) => {
   await load();
 });
 
+async function removeBook(id) {
+  await db.del('books', id);
+  await deletePdf(id);
+  await db.del('texts', id);
+  await db.del('notes', id);
+}
+
 $('#deleteBookBtn').onclick = async () => {
   const book = state.books.find((b) => b.id === editingId);
   if (!book) return;
   if (!confirm(`Excluir "${book.title}"? Isso não pode ser desfeito.`)) return;
-
-  await db.del('books', book.id);
-  await db.del('files', book.id);
-  await db.del('texts', book.id);
+  await removeBook(book.id);
   $('#editDialog').close();
   await load();
 };
 
-// ---------- Busca no texto ----------
-let searchTimer;
-
-$('#fullTextBtn').onclick = () => {
-  $('#fullTextInput').value = '';
-  $('#fullTextResults').innerHTML = '';
-  $('#searchDialog').showModal();
-  $('#fullTextInput').focus();
+$('#toolsFromEdit').onclick = () => {
+  const id = editingId;
+  $('#editDialog').close();
+  openTools(id);
 };
 
-$('#fullTextInput').addEventListener('input', () => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(runFullTextSearch, 300);
-});
+// ---------- Ferramentas do PDF ----------
+let toolsBookId = null;
 
-async function runFullTextSearch() {
-  const q = $('#fullTextInput').value.trim().toLowerCase();
-  const out = $('#fullTextResults');
-  out.innerHTML = '';
-
-  if (q.length < 3) {
-    out.textContent = 'Digite pelo menos 3 letras.';
-    return;
+function openTools(bookId) {
+  const b = state.books.find((x) => x.id === bookId);
+  if (!b) return;
+  toolsBookId = bookId;
+  $('#toolsTitle').textContent = b.title;
+  for (const id of ['splitFrom', 'splitTo', 'rotFrom', 'rotTo']) {
+    const input = $('#' + id);
+    input.max = b.pages;
+    input.min = 1;
   }
-
-  let hits = 0;
-  const LIMIT = 200;
-
-  outer: for (const book of state.books) {
-    const rec = await db.get('texts', book.id);
-    if (!rec) continue;
-
-    for (let i = 0; i < rec.pages.length; i++) {
-      const text = rec.pages[i];
-      const idx = text.toLowerCase().indexOf(q);
-      if (idx === -1) continue;
-
-      const start = Math.max(0, idx - 60);
-      const snippet = text.slice(start, idx + q.length + 60).replace(/\s+/g, ' ');
-
-      const row = el('button', { className: 'hit' });
-      row.append(
-        el('strong', {}, `${book.title} — p. ${i + 1}`),
-        el('small', {}, `…${snippet}…`)
-      );
-      row.onclick = () => {
-        $('#searchDialog').close();
-        openBook(book.id, i + 1);
-      };
-      out.append(row);
-
-      hits++;
-      if (hits >= LIMIT) {
-        out.append(el('small', {}, `Mostrando os primeiros ${LIMIT} resultados.`));
-        break outer;
-      }
-    }
-  }
-
-  if (hits === 0) out.textContent = 'Nenhum resultado.';
+  $('#splitFrom').value = 1;
+  $('#splitTo').value = b.pages;
+  $('#rotFrom').value = 1;
+  $('#rotTo').value = b.pages;
+  $('#toolsStatus').textContent = '';
+  $('#toolsDialog').showModal();
 }
+
+function rangeFrom(fromId, toId, max) {
+  const from = Number($(`#${fromId}`).value);
+  const to = Number($(`#${toId}`).value);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to > max || from > to) {
+    throw new Error(`Informe um intervalo válido, entre 1 e ${max}.`);
+  }
+  return { from, to };
+}
+
+function toolStatus(text) {
+  $('#toolsStatus').textContent = text;
+}
+
+$('#splitBtn').onclick = async () => {
+  const b = state.books.find((x) => x.id === toolsBookId);
+  try {
+    const { from, to } = rangeFrom('splitFrom', 'splitTo', b.pages);
+    toolStatus('Criando PDF com as páginas escolhidas…');
+    const blob = await loadPdf(b.id);
+    const bytes = await splitPdf(new Uint8Array(await blob.arrayBuffer()), from, to);
+    const allTexts = (await db.get('texts', b.id))?.pages || [];
+    await addBookFromBytes(bytes, {
+      title: `${b.title} (p. ${from}–${to})`,
+      folderId: b.folderId,
+      texts: allTexts.slice(from - 1, to),
+    });
+    toolStatus('PDF criado na biblioteca.');
+    await load();
+  } catch (err) {
+    toolStatus(err.message);
+  }
+};
+
+$('#rotateBtn').onclick = async () => {
+  const b = state.books.find((x) => x.id === toolsBookId);
+  try {
+    const { from, to } = rangeFrom('rotFrom', 'rotTo', b.pages);
+    const angle = Number($('#rotAngle').value);
+    toolStatus('Girando páginas…');
+    const blob = await loadPdf(b.id);
+    const bytes = await rotatePdf(new Uint8Array(await blob.arrayBuffer()), from, to, angle);
+    const newBlob = new Blob([bytes], { type: 'application/pdf' });
+    await savePdf(b.id, newBlob);
+
+    const pdf = await openDocument(newBlob);
+    b.cover = await renderCover(pdf);
+    pdf.destroy();
+    await db.put('books', b);
+    toolStatus('Páginas giradas.');
+    await load();
+  } catch (err) {
+    toolStatus(err.message);
+  }
+};
+
+$('#ocrBtn').onclick = async () => {
+  const b = state.books.find((x) => x.id === toolsBookId);
+  if (!b) return;
+  if (!confirm('O reconhecimento de texto pode levar vários minutos em PDFs grandes. Deixe o tablet carregando. Continuar?')) return;
+  try {
+    toolStatus('Carregando o reconhecimento de texto…');
+    const blob = await loadPdf(b.id);
+    const pdf = await openDocument(blob);
+    try {
+      const pages = await recognizePages(pdf, (n, total) =>
+        toolStatus(`Reconhecendo texto: página ${n} de ${total}…`)
+      );
+      await db.put('texts', { id: b.id, pages });
+      const found = pages.filter(Boolean).length;
+      toolStatus(`OCR concluído: texto encontrado em ${found} de ${pages.length} páginas.`);
+    } finally {
+      pdf.destroy();
+    }
+    await load();
+  } catch (err) {
+    toolStatus('Não foi possível concluir o OCR: ' + err.message);
+  }
+};
+
+// ---------- Estatísticas ----------
+$('#statsBtn').onclick = async () => {
+  const sessions = await db.getAll('sessions');
+  const perDay = {};
+  for (const s of sessions) {
+    perDay[s.date] ||= { min: 0, pages: 0 };
+    perDay[s.date].min += s.minutes;
+    perDay[s.date].pages += s.pages;
+  }
+
+  const dates = [];
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    dates.push(d.toLocaleDateString('sv-SE'));
+  }
+
+  const max = Math.max(1, ...dates.map((d) => perDay[d]?.min || 0));
+  const body = $('#statsBody');
+  body.innerHTML = '';
+  for (const d of dates) {
+    const v = perDay[d] || { min: 0, pages: 0 };
+    const fill = el('span');
+    fill.style.width = (v.min / max) * 100 + '%';
+    const bar = el('div', { className: 'stat-bar' });
+    bar.append(fill);
+    const row = el('div', { className: 'stat-row' });
+    row.append(
+      el('small', {}, d.slice(5)),
+      bar,
+      el('small', {}, `${Math.round(v.min)} min · ${v.pages} p.`)
+    );
+    body.append(row);
+  }
+
+  const totalMin = sessions.reduce((a, s) => a + s.minutes, 0);
+  const totalPages = sessions.reduce((a, s) => a + s.pages, 0);
+  const finished = state.books.filter((b) => b.pages && b.lastPage >= b.pages).length;
+  $('#statsSummary').textContent =
+    `Total: ${Math.round(totalMin)} min · ${totalPages} páginas vistas · ` +
+    `${finished} livro(s) concluído(s) · ${state.books.length} na biblioteca`;
+  $('#statsDialog').showModal();
+};
 
 // ---------- Backup ----------
 $('#exportBtn').onclick = async () => {
@@ -630,16 +779,18 @@ $('#exportBtn').onclick = async () => {
     const files = {};
     files['library.json'] = enc(
       JSON.stringify({
-        version: 1,
+        version: 2,
         exportedAt: new Date().toISOString(),
         folders: state.folders,
         books: state.books,
+        notes: await db.getAll('notes'),
+        sessions: await db.getAll('sessions'),
       })
     );
 
     for (const b of state.books) {
-      const rec = await db.get('files', b.id);
-      if (rec) files[`files/${b.id}.pdf`] = new Uint8Array(await rec.blob.arrayBuffer());
+      const blob = await loadPdf(b.id);
+      if (blob) files[`files/${b.id}.pdf`] = new Uint8Array(await blob.arrayBuffer());
       const txt = await db.get('texts', b.id);
       if (txt) files[`texts/${b.id}.json`] = enc(JSON.stringify(txt.pages));
     }
@@ -672,12 +823,14 @@ $('#backupInput').onchange = async (e) => {
     for (const b of lib.books || []) {
       const pdfBytes = entries[`files/${b.id}.pdf`];
       if (!pdfBytes) continue;
-      await db.put('files', { id: b.id, blob: new Blob([pdfBytes], { type: 'application/pdf' }) });
+      await savePdf(b.id, new Blob([pdfBytes], { type: 'application/pdf' }));
       const txt = entries[`texts/${b.id}.json`];
       if (txt) await db.put('texts', { id: b.id, pages: JSON.parse(dec(txt)) });
       await db.put('books', b);
       restored++;
     }
+    for (const n of lib.notes || []) await db.put('notes', n);
+    for (const s of lib.sessions || []) await db.put('sessions', s);
 
     await load();
     alert(`Backup restaurado: ${restored} PDF(s).`);
@@ -700,9 +853,7 @@ const PRESETS = [
   { name: 'Grafite', color: '#374151' },
 ];
 
-function isValidHex(c) {
-  return typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
-}
+const isValidHex = (c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 
 function isLightColor(hex) {
   const n = parseInt(hex.slice(1), 16);
@@ -720,7 +871,6 @@ function currentAccent() {
 function applyAccent(color) {
   const root = document.documentElement;
   root.style.setProperty('--accent', color);
-  // Texto sobre a cor de destaque fica escuro em cores claras e branco em cores escuras
   root.style.setProperty('--on-accent', isLightColor(color) ? '#111827' : '#ffffff');
   document.querySelector('meta[name="theme-color"]').setAttribute('content', color);
 }
@@ -765,4 +915,8 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch((err) => console.error('SW falhou:', err));
 }
 
-load();
+initReader({ onClose: () => load() });
+
+load().then(() => importShared()).then(() => {
+  if (new URLSearchParams(location.search).has('share')) history.replaceState(null, '', './');
+});
