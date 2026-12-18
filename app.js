@@ -73,6 +73,7 @@ function renderFolders() {
           : state.books.filter((b) => b.folderId === f.id).length;
 
     const row = el('div', { className: 'folder-row' });
+    if (f.id !== 'all') row.dataset.dropFolder = f.id; // alvo para arrastar cards
     const btn = el('button', {
       className: 'folder' + (state.folder === f.id ? ' active' : ''),
       title: f.name,
@@ -143,7 +144,7 @@ function renderGrid() {
   for (const b of list) {
     const card = el('article', { className: 'card' });
 
-    const cover = el('img', { className: 'cover', alt: '' });
+    const cover = el('img', { className: 'cover', alt: '', draggable: false });
     if (b.cover) cover.src = b.cover;
 
     const info = el('div', { className: 'info' });
@@ -167,7 +168,11 @@ function renderGrid() {
     };
 
     card.append(cover, info, editBtn);
-    card.onclick = () => openBook(b.id);
+    card.onclick = () => {
+      if (Date.now() - lastDragEnd < 400) return; // não abre o PDF logo após arrastar
+      openBook(b.id);
+    };
+    attachDrag(card, b);
     grid.append(card);
   }
 }
@@ -176,6 +181,143 @@ $('#searchInput').addEventListener('input', (e) => {
   state.query = e.target.value;
   renderGrid();
 });
+
+// ---------- Arrastar entre pastas ----------
+// Usa eventos de ponteiro, então funciona com mouse e com toque no tablet.
+// No toque, segure o card por cerca de meio segundo antes de arrastar,
+// para não atrapalhar a rolagem da grade.
+const drag = { active: false, book: null, ghost: null, card: null };
+let lastDragEnd = 0;
+
+// Impede a rolagem da tela enquanto um card está sendo arrastado
+window.addEventListener(
+  'touchmove',
+  (e) => {
+    if (drag.active) e.preventDefault();
+  },
+  { passive: false }
+);
+
+function attachDrag(card, book) {
+  card.addEventListener('contextmenu', (e) => e.preventDefault());
+  // Impede o arrasto nativo do navegador (da capa, por exemplo), que cancelaria nosso arrasto
+  card.addEventListener('dragstart', (e) => e.preventDefault());
+
+  card.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.edit')) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const touch = e.pointerType !== 'mouse';
+    const pointerId = e.pointerId;
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    let started = false;
+    let timer = null;
+
+    const begin = (x, y) => {
+      started = true;
+      startDrag(book, card, x, y);
+    };
+
+    if (touch) timer = setTimeout(() => begin(x0, y0), 500);
+
+    function cleanup() {
+      clearTimeout(timer);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    }
+
+    function onMove(ev) {
+      if (ev.pointerId !== pointerId) return;
+      if (!started) {
+        const dist = Math.hypot(ev.clientX - x0, ev.clientY - y0);
+        if (dist < (touch ? 12 : 6)) return;
+        if (touch) {
+          cleanup(); // no toque, movimento antes do toque longo é rolagem
+          return;
+        }
+        begin(ev.clientX, ev.clientY);
+      }
+      moveDrag(ev.clientX, ev.clientY);
+    }
+
+    function onUp(ev) {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      if (started) endDrag(ev.clientX, ev.clientY);
+    }
+
+    function onCancel(ev) {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      if (started) clearDrag();
+    }
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+  });
+}
+
+function startDrag(book, card, x, y) {
+  drag.active = true;
+  drag.book = book;
+  drag.card = card;
+  drag.ghost = el('div', { className: 'drag-ghost' }, book.title);
+  document.body.append(drag.ghost);
+  card.classList.add('dragging');
+  if (navigator.vibrate) navigator.vibrate(15);
+  moveDrag(x, y);
+}
+
+function moveDrag(x, y) {
+  if (!drag.ghost) return;
+  drag.ghost.style.left = x + 'px';
+  drag.ghost.style.top = y + 'px';
+
+  const target = dropTargetAt(x, y);
+  document.querySelectorAll('.drop-target').forEach((n) => {
+    if (n !== target) n.classList.remove('drop-target');
+  });
+  if (target) target.classList.add('drop-target');
+}
+
+function dropTargetAt(x, y) {
+  const node = document.elementFromPoint(x, y);
+  return node ? node.closest('[data-drop-folder]') : null;
+}
+
+function clearDrag() {
+  drag.active = false;
+  drag.card?.classList.remove('dragging');
+  drag.ghost?.remove();
+  drag.book = null;
+  drag.card = null;
+  drag.ghost = null;
+  document.querySelectorAll('.drop-target').forEach((n) => n.classList.remove('drop-target'));
+  lastDragEnd = Date.now();
+}
+
+async function endDrag(x, y) {
+  const book = drag.book;
+  const target = dropTargetAt(x, y);
+  clearDrag();
+  if (!book || !target) return;
+
+  const folderId = target.dataset.dropFolder === 'none' ? null : target.dataset.dropFolder;
+  if ((book.folderId || null) === folderId) return;
+
+  book.folderId = folderId;
+  await db.put('books', book);
+
+  const folderName = folderId
+    ? state.folders.find((f) => f.id === folderId)?.name ?? 'pasta'
+    : 'Sem pasta';
+  setProgress(`"${book.title}" movido para ${folderName}.`);
+  setTimeout(() => setProgress(''), 2500);
+  await load();
+}
 
 // ---------- Importação ----------
 $('#importBtn').onclick = () => $('#fileInput').click();
@@ -545,6 +687,76 @@ $('#backupInput').onchange = async (e) => {
     setProgress('');
   }
 };
+
+// ---------- Aparência ----------
+const DEFAULT_ACCENT = '#2563eb';
+const PRESETS = [
+  { name: 'Azul', color: '#2563eb' },
+  { name: 'Verde', color: '#16a34a' },
+  { name: 'Roxo', color: '#7c3aed' },
+  { name: 'Laranja', color: '#ea580c' },
+  { name: 'Vermelho', color: '#dc2626' },
+  { name: 'Turquesa', color: '#0d9488' },
+  { name: 'Grafite', color: '#374151' },
+];
+
+function isValidHex(c) {
+  return typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
+}
+
+function isLightColor(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.6;
+}
+
+function currentAccent() {
+  const saved = localStorage.getItem('accent');
+  return isValidHex(saved) ? saved : DEFAULT_ACCENT;
+}
+
+function applyAccent(color) {
+  const root = document.documentElement;
+  root.style.setProperty('--accent', color);
+  // Texto sobre a cor de destaque fica escuro em cores claras e branco em cores escuras
+  root.style.setProperty('--on-accent', isLightColor(color) ? '#111827' : '#ffffff');
+  document.querySelector('meta[name="theme-color"]').setAttribute('content', color);
+}
+
+function saveAccent(color) {
+  localStorage.setItem('accent', color);
+  applyAccent(color);
+  renderSwatches();
+}
+
+function renderSwatches() {
+  const box = $('#swatches');
+  const current = currentAccent();
+  box.innerHTML = '';
+  for (const p of PRESETS) {
+    const sw = el('button', {
+      type: 'button',
+      className: 'swatch' + (p.color === current ? ' current' : ''),
+      title: p.name,
+    });
+    sw.style.background = p.color;
+    sw.onclick = () => saveAccent(p.color);
+    box.append(sw);
+  }
+  $('#customColor').value = current;
+}
+
+$('#appearanceBtn').onclick = () => {
+  renderSwatches();
+  $('#appearanceDialog').showModal();
+};
+
+$('#customColor').addEventListener('input', (e) => saveAccent(e.target.value));
+$('#resetAccent').onclick = () => saveAccent(DEFAULT_ACCENT);
+
+applyAccent(currentAccent());
 
 // ---------- Inicialização ----------
 if (navigator.storage?.persist) navigator.storage.persist();

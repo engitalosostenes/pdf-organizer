@@ -16,6 +16,7 @@
       <h1>PDF Organizer</h1>
       <nav id="folders"></nav>
       <button id="newFolderBtn" class="ghost">+ Nova pasta</button>
+      <button id="appearanceBtn" class="ghost">Aparência</button>
     </aside>
 
     <main>
@@ -78,6 +79,25 @@
       <div class="dialog-actions">
         <span class="spacer"></span>
         <button value="close" class="ghost">Fechar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Aparência -->
+  <dialog id="appearanceDialog">
+    <form method="dialog">
+      <h2>Aparência</h2>
+      <p class="hint">Cor de destaque usada em botões, pasta selecionada e barras de progresso.</p>
+      <div id="swatches" class="swatches"></div>
+      <label>Cor personalizada <input type="color" id="customColor"></label>
+      <div class="preview">
+        <button type="button" class="primary">Botão</button>
+        <span class="folder active">Pasta ativa</span>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="resetAccent" class="ghost">Restaurar padrão</button>
+        <span class="spacer"></span>
+        <button value="close" class="primary">Concluir</button>
       </div>
     </form>
   </dialog>

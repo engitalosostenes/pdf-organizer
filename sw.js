@@ -1,6 +1,6 @@
 // Service worker: deixa o app funcionar offline.
 // Ao mudar algum arquivo do app, aumente a versão do CACHE para forçar a atualização.
-const CACHE = 'pdf-organizer-v1';
+const CACHE = 'pdf-organizer-v2';
 
 const ASSETS = [
   './',
